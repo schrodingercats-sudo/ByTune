@@ -15,7 +15,7 @@
  * and the answer is remembered in a main-only store keyed by Spotify id (or the song's text).
  */
 import { BrowserWindow, session } from "electron";
-import { currentOwner } from "./data-transition";
+import { currentOwner, serializeData } from "./data-transition";
 import * as music from "./music-service";
 import * as persist from "./persist";
 import { openSecret, sealSecret } from "./secrets";
@@ -317,129 +317,173 @@ export function spotifyPlaylist(id: string): Promise<ImportedPlaylist> {
   );
 }
 
-/** Keeps a captured session for this ByTune owner: checks it's a signed-in one, and learns the account's name. */
-async function adopt(cookie: string): Promise<void> {
-  const s = here();
-  s.access = await mint(cookie);
-  // A new Spotify account here starts afresh: no name or playlists of the one before.
-  await saveAccount(null);
-  await saveAccount({ cookie: sealSecret(cookie) });
-  try {
-    const name = web.parseProfileName(await query("profileAttributes", {}, s.access.token));
-    await saveAccount({ name });
-  } catch (err) {
-    console.warn("[bytune] spotify: profile:", err instanceof Error ? err.message : err);
-  }
-  s.problem = null;
-}
+/** The interactive sign-in has a deadline; session verification uses the existing bounded requests. */
+const SIGN_IN_TIMEOUT_MS = 5 * 60_000;
+const GOOGLE_BLOCKED = "Google sign-in isn't supported in this window. Try another Spotify sign-in method, or import a playlist by link or file.";
+const CANCELLED = "Spotify sign-in cancelled.";
+const SIGN_IN_HOST = /^(?:[a-z0-9-]+\.)*spotify\.com$|^appleid\.apple\.com$|^(?:www|m)\.facebook\.com$/i;
 
-const SIGN_IN_HOST = /^(?:[a-z0-9-]+\.)*spotify\.com$|^accounts\.google\.com$|^appleid\.apple\.com$|^(?:www|m)\.facebook\.com$/i;
-function signInUrl(url: string): boolean {
+function signInProblem(url: string): string | null {
   try {
     const u = new URL(url);
-    return u.protocol === "https:" && SIGN_IN_HOST.test(u.hostname);
-  } catch {
-    return false;
-  }
+    if (u.protocol === "https:" && u.hostname === "accounts.google.com") return GOOGLE_BLOCKED;
+    if (u.protocol === "https:" && SIGN_IN_HOST.test(u.hostname)) return null;
+  } catch { /* malformed URL */ }
+  return "Spotify sign-in tried to open an unsupported page. Try another sign-in method or import a playlist by link.";
 }
 
-/** No page in the sign-in window leaves Spotify's (and its sign-in partners') pages. */
-function lockDown(contents: Electron.WebContents): void {
-  contents.setWindowOpenHandler(({ url }) =>
-    signInUrl(url)
-      ? { action: "allow", overrideBrowserWindowOptions: { autoHideMenuBar: true, webPreferences: { partition: PARTITION, sandbox: true, contextIsolation: true, nodeIntegration: false } } }
-      : { action: "deny" }
-  );
-  contents.on("did-create-window", (child) => lockDown(child.webContents));
+interface SignInAttempt {
+  owner: string;
+  cancelled: boolean;
+  stop?: (message: string) => void;
+}
+
+/** Verify outside the owner transition queue, then commit only to the initiating owner. */
+async function adopt(cookie: string, attempt: SignInAttempt): Promise<void> {
+  const access = await mint(cookie);
+  let name: string | undefined;
+  try {
+    name = web.parseProfileName(await query("profileAttributes", {}, access.token));
+  } catch { /* a profile name is optional */ }
+  await serializeData(async () => {
+    if (attempt.cancelled || currentOwner() !== attempt.owner) throw new SpotifySessionError(CANCELLED);
+    // Replace the record atomically (never retain playlists from a previously connected Spotify account).
+    await save({ owners: { ...saved().owners, [attempt.owner]: { cookie: sealSecret(cookie), ...(name ? { name } : {}) } } });
+    if (currentOwner() === attempt.owner) Object.assign(here(), { access, problem: null });
+  });
+}
+
+/** Apply the same navigation rules to the parent and every allowed popup. */
+function lockDown(contents: Electron.WebContents, fail: (message: string) => void): void {
+  contents.setWindowOpenHandler(({ url }) => {
+    const problem = signInProblem(url);
+    if (problem) {
+      // Unrelated popups remain denied without interrupting a valid Spotify sign-in.
+      if (problem === GOOGLE_BLOCKED) fail(problem);
+      return { action: "deny" };
+    }
+    return { action: "allow", overrideBrowserWindowOptions: { autoHideMenuBar: true, webPreferences: { partition: PARTITION, sandbox: true, contextIsolation: true, nodeIntegration: false } } };
+  });
+  contents.on("did-create-window", (child) => lockDown(child.webContents, fail));
   contents.on("will-navigate", (event) => {
-    if (!signInUrl(event.url)) event.preventDefault();
+    const problem = signInProblem(event.url);
+    if (problem) { event.preventDefault(); fail(problem); }
   });
   contents.on("will-redirect", (event) => {
-    if (event.isMainFrame && !signInUrl(event.url)) event.preventDefault();
+    if (!event.isMainFrame) return;
+    const problem = signInProblem(event.url);
+    if (problem) { event.preventDefault(); fail(problem); }
   });
   contents.on("will-attach-webview", (event) => event.preventDefault());
+  contents.on("did-fail-load", (_e, code, _description, _url, isMainFrame) => {
+    // ERR_ABORTED is also emitted when a normal redirect replaces a page.
+    if (isMainFrame && code !== -3) fail("Spotify's sign-in page couldn't load. Check your connection or import a playlist by link.");
+  });
+  contents.on("render-process-gone", () => fail("The Spotify sign-in window stopped responding. Please try again."));
 }
 
 let connecting: Promise<SpotifyStatus> | null = null;
 let signInWindow: BrowserWindow | null = null;
+let activeAttempt: SignInAttempt | null = null;
 
-/** Opens Spotify's sign-in; resolves once the session is kept, or the window is closed. */
+/** Cancel without disconnecting an existing Spotify account. */
+export function cancelSpotifyConnect(): void {
+  if (!activeAttempt) return;
+  activeAttempt.cancelled = true;
+  activeAttempt.stop?.(CANCELLED);
+}
+
+/** Opens Spotify's sign-in; concurrent callers share the same attempt. */
 export function connectSpotify(parent: BrowserWindow | null): Promise<SpotifyStatus> {
   if (signInWindow && !signInWindow.isDestroyed()) signInWindow.focus();
-  connecting ??= openSignIn(parent).finally(() => (connecting = null));
+  if (connecting) return connecting;
+  const attempt: SignInAttempt = { owner: currentOwner(), cancelled: false };
+  activeAttempt = attempt;
+  connecting = openSignIn(parent, attempt).finally(() => {
+    activeAttempt = null;
+    connecting = null;
+  });
   return connecting;
 }
 
-async function openSignIn(parent: BrowserWindow | null): Promise<SpotifyStatus> {
+async function openSignIn(parent: BrowserWindow | null, attempt: SignInAttempt): Promise<SpotifyStatus> {
   const ses = session.fromPartition(PARTITION);
   ses.setPermissionRequestHandler((_wc, _permission, callback) => callback(false));
   ses.setPermissionCheckHandler(() => false);
-  ses.setUserAgent(UA);
-  // A fresh sign-in every time: nothing of an earlier account is left to pick up.
+  // Do not disguise the embedded browser to get around a provider's security policy.
   await ses.clearStorageData();
-  const win = new BrowserWindow({
-    width: 480,
-    height: 760,
-    ...(parent ? { parent } : {}),
-    title: "Connect Spotify",
-    autoHideMenuBar: true,
-    backgroundColor: "#121212",
-    webPreferences: { partition: PARTITION, sandbox: true, contextIsolation: true, nodeIntegration: false, webviewTag: false, spellcheck: false },
-  });
-  signInWindow = win;
-  lockDown(win.webContents);
-  return new Promise<SpotifyStatus>((resolve, reject) => {
-    let done = false;
-    let failed: string | null = null;
-    const finish = async (cookie: string | null): Promise<void> => {
-      if (done) return;
-      done = true;
-      ses.cookies.removeListener("changed", onCookie);
-      if (cookie) {
-        try {
-          await adopt(cookie);
-        } catch (err) {
-          here().problem = err instanceof SpotifySessionError ? err.message : CHANGED;
-          console.warn("[bytune] spotify: connect:", err instanceof Error ? err.message : err);
+  if (attempt.cancelled || currentOwner() !== attempt.owner) throw new SpotifySessionError(CANCELLED);
+
+  let win: BrowserWindow | null = null;
+  let cookie: string;
+  try {
+    win = new BrowserWindow({
+      width: 480,
+      height: 760,
+      ...(parent ? { parent } : {}),
+      title: "Connect Spotify",
+      autoHideMenuBar: true,
+      backgroundColor: "#121212",
+      webPreferences: { partition: PARTITION, sandbox: true, contextIsolation: true, nodeIntegration: false, webviewTag: false, spellcheck: false },
+    });
+    signInWindow = win;
+    const window = win;
+    cookie = await new Promise<string>((resolve, reject) => {
+      let done = false;
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const finish = (value: string | null, message?: string): void => {
+        if (done) return;
+        done = true;
+        clearTimeout(timer);
+        ses.cookies.removeListener("changed", onCookie);
+        attempt.stop = undefined;
+        if (value !== null) resolve(value);
+        else reject(new SpotifySessionError(message ?? CANCELLED));
+      };
+      const fail = (message: string): void => finish(null, message);
+      const onCookie = (_e: Electron.Event, cookie: Electron.Cookie, _cause: string, removed: boolean): void => {
+        const domain = (cookie.domain ?? "").replace(/^\./, "");
+        if (!removed && cookie.name === "sp_dc" && /(^|\.)spotify\.com$/.test(domain) && COOKIE.test(cookie.value)) {
+          if (attempt.cancelled || currentOwner() !== attempt.owner) fail(CANCELLED);
+          else finish(cookie.value);
         }
-      }
-      // Every window of the sign-in, a Facebook or Apple popup included.
-      for (const w of BrowserWindow.getAllWindows()) if (w.webContents.session === ses) w.close();
-      signInWindow = null;
-      // The sealed copy is the only one kept.
-      await ses.clearStorageData().catch(() => undefined);
-      if (failed) reject(new Error(failed));
-      else resolve(spotifyStatus());
-    };
-    const onCookie = (_e: Electron.Event, cookie: Electron.Cookie, _cause: string, removed: boolean): void => {
-      const domain = (cookie.domain ?? "").replace(/^\./, "");
-      if (!removed && cookie.name === "sp_dc" && /(^|\.)spotify\.com$/.test(domain) && COOKIE.test(cookie.value)) void finish(cookie.value);
-    };
-    ses.cookies.on("changed", onCookie);
-    // A sign-in page that never shows (unreachable, blocked, or sent outside the sign-in where Spotify
-    // isn't available) left a blank window: close it and say why instead.
-    let shown = false;
-    const neverShown = (): void => {
-      if (shown) return;
-      failed = "Spotify's sign-in page didn't open. Spotify may not be available where you are, or your network may be blocking it.";
-      void finish(null);
-    };
-    win.webContents.once("did-finish-load", () => (shown = true));
-    // -3 is a load replaced by the next one, which a working sign-in does too.
-    win.webContents.on("did-fail-load", (_e, code, _description, _url, isMainFrame) => {
-      if (isMainFrame && code !== -3) neverShown();
+      };
+      attempt.stop = fail;
+      timer = setTimeout(() => fail("Spotify sign-in timed out. Please try again or import a playlist by link."), SIGN_IN_TIMEOUT_MS);
+      ses.cookies.on("changed", onCookie);
+      try {
+        lockDown(window.webContents, fail);
+        window.once("closed", () => fail(CANCELLED));
+        if (attempt.cancelled) { fail(CANCELLED); return; }
+        void window.loadURL(`https://accounts.spotify.com/login?continue=${encodeURIComponent(`${WEB}/`)}`).catch((err: unknown) => {
+          // The load event handles real network failures, including later navigations.
+          if (!(err instanceof Error && /ERR_ABORTED/.test(err.message))) fail("Spotify's sign-in page couldn't load. Please try again.");
+        });
+      } catch { fail("Couldn't open the Spotify sign-in window. Please try again."); }
     });
-    // lockDown stops a redirect out of the sign-in, which would leave the window blank as well.
-    win.webContents.on("will-redirect", (event) => {
-      if (event.isMainFrame && !signInUrl(event.url)) neverShown();
-    });
-    win.on("closed", () => void finish(null));
-    void win.loadURL(`https://accounts.spotify.com/login?continue=${encodeURIComponent(`${WEB}/`)}`).catch(() => undefined);
-  });
+  } finally {
+    // No provider window or temporary browsing session survives a terminal path.
+    for (const w of BrowserWindow.getAllWindows()) {
+      if (!w.isDestroyed() && w.webContents.session === ses) w.destroy();
+    }
+    signInWindow = null;
+    await ses.clearStorageData().catch(() => undefined);
+  }
+
+  if (attempt.cancelled || currentOwner() !== attempt.owner) throw new SpotifySessionError(CANCELLED);
+  try {
+    await adopt(cookie, attempt);
+  } catch (err) {
+    if (attempt.cancelled || currentOwner() !== attempt.owner) throw new SpotifySessionError(CANCELLED);
+    throw new SpotifySessionError(err instanceof SpotifySessionError ? err.message : CHANGED);
+  }
+  if (attempt.cancelled || currentOwner() !== attempt.owner) throw new SpotifySessionError(CANCELLED);
+  return spotifyStatus();
 }
 
 /** Disconnect: this owner's session and playlists, the sign-in window's storage, tokens and remembered matches go. */
 export async function disconnectSpotify(): Promise<void> {
+  cancelSpotifyConnect();
   await saveAccount(null).catch(() => undefined);
   await forgetSessions(false);
 }
@@ -450,7 +494,7 @@ export function forgetSpotify(): Promise<void> {
 }
 
 async function forgetSessions(everyone: boolean): Promise<void> {
-  if (signInWindow && !signInWindow.isDestroyed()) signInWindow.close();
+  cancelSpotifyConnect();
   Object.assign(live, { owner: "", access: null, problem: null });
   matches = {};
   if (saveTimer) clearTimeout(saveTimer);

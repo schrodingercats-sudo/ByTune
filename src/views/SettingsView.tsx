@@ -77,7 +77,7 @@ import { useLibrary } from "../stores/library";
 import { avatarSeed, dayText, shownName, useSession } from "../lib/session";
 import { openMoveCard } from "../components/MoveToDrive";
 import { displayNameProblem, normalizeDisplayName } from "../lib/account-validators";
-import { askToDisconnectSpotify, connectSpotify, ipcMessage, useSpotify } from "../lib/spotify";
+import { askToDisconnectSpotify, cancelSpotifyConnect, connectSpotify, ipcMessage, useSpotify } from "../lib/spotify";
 import { useUpdates } from "../lib/updates";
 import { SpotifyIcon } from "../components/SpotifyIcon";
 import { MATCH_LANGUAGES, type MatchLanguage } from "../../electron/track-match";
@@ -787,7 +787,7 @@ function ConnectedServices() {
   return (
     <Group
       title="Connected services"
-      note="Connecting signs in to Spotify in a window of its own. ByTune keeps that session on this computer for this ByTune account, encrypted, and never uploads it. It reads your playlists the way Spotify's web player does, which isn't an official Spotify feature: it may stop working, and it isn't allowed by Spotify's terms. Songs are found on YouTube Music to play."
+      note="Connecting signs in to Spotify in a window of its own. Google sign-in is not supported here; use another Spotify sign-in method or import by link or file. ByTune keeps that session on this computer for this ByTune account, encrypted, and never uploads it. It reads your playlists the way Spotify's web player does, which isn't an official Spotify feature: it may stop working, and it isn't allowed by Spotify's terms. Songs are found on YouTube Music to play."
     >
       <Row
         icon={SpotifyIcon}
@@ -800,14 +800,16 @@ function ConnectedServices() {
               : "Your playlists and Liked Songs, in your library"
         }
         control={
-          status.connected ? (
+          connecting ? (
+            <Button onClick={cancelSpotifyConnect}>Cancel</Button>
+          ) : status.connected ? (
             <>
               {status.problem && <Button onClick={connect}>Reconnect</Button>}
               <Button onClick={askToDisconnectSpotify}>Disconnect</Button>
             </>
           ) : (
-            <Button kind="primary" onClick={connect} disabled={connecting}>
-              {connecting ? "Connecting…" : "Connect"}
+            <Button kind="primary" onClick={connect}>
+              Connect
             </Button>
           )
         }

@@ -5,7 +5,7 @@
  * playlist link works either way.
  */
 import { SPOTIFY_GREEN, SpotifyIcon } from "../components/SpotifyIcon";
-import { askToDisconnectSpotify, connectSpotify, spotifyUrl, useSpotify } from "../lib/spotify";
+import { askToDisconnectSpotify, cancelSpotifyConnect, connectSpotify, spotifyUrl, useSpotify } from "../lib/spotify";
 import { useUI } from "../stores/ui";
 import { SpaceAppView } from "./SpaceAppView";
 
@@ -37,6 +37,8 @@ export function SpotifyView() {
         connecting,
         refresh: () => useSpotify.getState().refresh(),
         connect: () => void connectSpotify(),
+        cancelConnect: cancelSpotifyConnect,
+        connectNote: "Google sign-in is not supported in this window. Try another Spotify sign-in method or import by link or file.",
         askToDisconnect: askToDisconnectSpotify,
         openPlaylist: (id) => useUI.getState().navigate({ name: "spotify", param: id }),
         webUrl: (id) => (id ? spotifyUrl(id) : "https://open.spotify.com"),
