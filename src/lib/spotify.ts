@@ -81,13 +81,19 @@ export function watchSpotify(): () => void {
   };
 }
 
+/** Cancel the pending sign-in, without disconnecting any saved account. */
+export function cancelSpotifyConnect(): void {
+  void requireBridge().spotifyCancelConnect().catch((err) => useUI.getState().toast(ipcMessage(err, "Couldn’t cancel Spotify sign-in."), "error"));
+}
+
 /** Opens Spotify's sign-in and says how it went; true once connected. */
 export async function connectSpotify(): Promise<boolean> {
   const ui = useUI.getState();
   try {
     await useSpotify.getState().connect();
   } catch (err) {
-    ui.toast(ipcMessage(err, "Couldn't connect Spotify."), "error");
+    const message = ipcMessage(err, "Couldn't connect Spotify.");
+    if (message !== "Spotify sign-in cancelled.") ui.toast(message, "error");
     return false;
   }
   const { status } = useSpotify.getState();
@@ -117,7 +123,7 @@ export function askToDisconnectSpotify(): void {
 export function askToConnectSpotify(): void {
   useUI.getState().openDialog({
     title: "Connect Spotify",
-    body: "Sign in to Spotify in a window of its own, and your playlists and Liked Songs show up here, played from YouTube Music. ByTune reads them the way Spotify's web player does, which isn't an official Spotify feature, so it may stop working.",
+    body: "Google sign-in is not supported in this window. Use another Spotify sign-in method or import by link or file. Sign in to Spotify in a window of its own, and your playlists and Liked Songs show up here, played from YouTube Music. ByTune reads them the way Spotify's web player does, which isn't an official Spotify feature, so it may stop working.",
     confirmLabel: "Connect",
     onConfirm: () =>
       void connectSpotify().then((ok) => {

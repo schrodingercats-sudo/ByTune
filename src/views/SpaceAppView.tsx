@@ -28,6 +28,7 @@ export interface SpaceApp {
   refresh(): Promise<void>;
   /** absent: the app can't be connected in this version, so links are the way in */
   connect?: () => void;
+  cancelConnect?: () => void;
   askToDisconnect(): void;
   /** opens one of the account's playlists, matched to YouTube Music */
   openPlaylist(id: string): void;
@@ -117,8 +118,8 @@ export function SpaceAppView({ app }: { app: SpaceApp }) {
         ) : (
           <>
             {app.connect && (
-              <button type="button" className={HERO_PLAY} onClick={app.connect} disabled={app.connecting}>
-                {app.connecting ? `Finish signing in in the ${app.name} window` : connected ? "Reconnect" : `Connect ${app.name}`}
+              <button type="button" className={HERO_PLAY} onClick={app.connecting && app.cancelConnect ? app.cancelConnect : app.connect} disabled={app.connecting && !app.cancelConnect}>
+                {app.connecting ? (app.cancelConnect ? "Cancel sign-in" : `Finish signing in in the ${app.name} window`) : connected ? "Reconnect" : `Connect ${app.name}`}
               </button>
             )}
             {addButton(!app.connect)}

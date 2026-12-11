@@ -191,6 +191,7 @@ const api = {
   applePlaylist: (id: string): Promise<ImportedPlaylist> => ipcRenderer.invoke("apple:playlist", id),
   spotifyStatus: (): Promise<SpotifyStatus> => ipcRenderer.invoke("spotify:status"),
   spotifyConnect: (): Promise<SpotifyStatus> => ipcRenderer.invoke("spotify:connect"),
+  spotifyCancelConnect: (): Promise<void> => ipcRenderer.invoke("spotify:cancelConnect"),
   spotifyDisconnect: (): Promise<SpotifyStatus> => ipcRenderer.invoke("spotify:disconnect"),
   spotifyPlaylists: (): Promise<SpotifyPlaylistInfo[]> => ipcRenderer.invoke("spotify:playlists"),
   spotifyPlaylist: (id: string): Promise<ImportedPlaylist> => ipcRenderer.invoke("spotify:playlist", id),

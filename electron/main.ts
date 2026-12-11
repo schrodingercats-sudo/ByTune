@@ -909,10 +909,17 @@ function registerIpc(): void {
   });
 
   ipc.handle("spotify:status", () => spotify.spotifyStatus());
-  ipc.handle("spotify:connect", () => spotify.connectSpotify(mainWindow));
-  ipc.handle("spotify:disconnect", async () => {
-    await spotify.disconnectSpotify();
-    return spotify.spotifyStatus();
+  ipc.handle("spotify:connect", () => {
+    if (dataResetActive) throw new Error("App data is being reset. Try again afterwards.");
+    return spotify.connectSpotify(mainWindow);
+  });
+  ipc.handle("spotify:cancelConnect", () => spotify.cancelSpotifyConnect());
+  ipc.handle("spotify:disconnect", () => {
+    spotify.cancelSpotifyConnect();
+    return transition.serializeData(async () => {
+      await spotify.disconnectSpotify();
+      return spotify.spotifyStatus();
+    });
   });
   ipc.handle("spotify:playlists", () => spotify.spotifyPlaylists());
   ipc.handle("spotify:playlist", (_e, id: unknown) => {
@@ -1041,6 +1048,7 @@ function registerIpc(): void {
   }));
   ipc.handle("app:resetData", () => transition.serializeData(async () => {
     dataResetActive = true;
+    spotify.cancelSpotifyConnect();
     try {
       await rooms.leaveRoom().catch(() => undefined);
       transition.invalidateResetDocuments();
@@ -1194,6 +1202,7 @@ function registerIpc(): void {
     const previous = transition.currentOwner();
     const info = await authenticate();
     const migrateGuest = previous === "guest" && info.isNewAccount === true;
+    spotify.cancelSpotifyConnect();
     await transition.changeOwner(info.userId ?? "guest", migrateGuest);
     rooms.forgetAccount();
     if (previous !== info.userId) {
@@ -1249,6 +1258,7 @@ function registerIpc(): void {
       (migrateGuest ? auth.carriedGuestName() : null) ??
       googleDisplayName(identity.name);
     await auth.setDriveProfile({ userId, email: identity.email, displayName: name ?? undefined });
+    spotify.cancelSpotifyConnect();
     await transition.changeOwner(userId, migrateGuest);
     rooms.forgetAccount();
     if (previous !== userId) {
@@ -1295,6 +1305,7 @@ function registerIpc(): void {
     const name = before.displayName ?? remoteName ?? googleDisplayName(identity.name);
     const previousOwner = transition.currentOwner();
     await auth.setDriveProfile({ userId, email: identity.email, displayName: name ?? undefined, legacyUserId: server?.userId });
+    spotify.cancelSpotifyConnect();
     await transition.adoptOwner(userId);
     rooms.forgetAccount();
     await spotify.moveSpotify(previousOwner, userId);
@@ -1332,6 +1343,7 @@ function registerIpc(): void {
     const name = normalizeDisplayName(text(displayName) ?? "");
     const problem = name ? displayNameProblem(name) : null;
     if (problem) throw new Error(problem);
+    spotify.cancelSpotifyConnect();
     await transition.changeOwner("guest", false);
     sync.resetSyncState();
     stats.reloadStore();
@@ -1380,6 +1392,7 @@ function registerIpc(): void {
     }
     rooms.forgetAccount();
     const info = await auth.signOut();
+    spotify.cancelSpotifyConnect();
     await transition.changeOwner("guest", false);
     sync.resetSyncState();
     stats.reloadStore();
